@@ -7,6 +7,7 @@ use turnkey_client::{
     generated::immutable::activity::v1::{ApproveActivityIntent, RejectActivityIntent},
 };
 
+/// Per-attempt limit. Votes run in the worker, so this is not bound by the webhook timeout.
 const TURNKEY_REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// The outbound consensus decision.
@@ -28,7 +29,7 @@ impl VoteError {
             }
             TurnkeyClientError::Http(error) => !error.is_builder() && !error.is_redirect(),
             // An incomplete or malformed response leaves the submission outcome unknown.
-            // Keep delivery retries available rather than silently losing the vote.
+            // Let the worker retry rather than silently losing the vote.
             TurnkeyClientError::MissingContentTypeHeader
             | TurnkeyClientError::HeaderToStrError(_)
             | TurnkeyClientError::HeaderFromStrError(_)
