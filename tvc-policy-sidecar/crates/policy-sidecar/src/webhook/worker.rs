@@ -219,21 +219,16 @@ impl VoteQueue {
         activity: ActivityWebhookPayload,
     ) -> Result<Enqueued, QueueFull> {
         // Turnkey redelivers with the same `X-Turnkey-Event-Id`, so one event votes once.
-        let is_new = self
-            .seen
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(event_id, Instant::now());
-        if !is_new {
+        // The lock is held until the activity is queued, so a concurrent delivery of the same
+        // event is only acknowledged as a duplicate once the first one is in the queue.
+        let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        if !seen.insert(event_id, Instant::now()) {
             self.metrics.record(Outcome::Duplicate);
             return Ok(Enqueued::Duplicate);
         }
         if self.sender.try_send(activity).is_err() {
             // Forget the event so the redelivery prompted by the 503 is not dropped as a duplicate.
-            self.seen
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(event_id);
+            seen.remove(event_id);
             self.metrics.record(Outcome::QueueFull);
             return Err(QueueFull);
         }
