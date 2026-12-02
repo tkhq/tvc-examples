@@ -10,6 +10,8 @@ use turnkey_client::{
 /// Per-attempt limit. Votes run in the worker, so this is not bound by the webhook timeout.
 const TURNKEY_REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
 
+const ACTIVITY_STATUS_REJECTED: &str = "ACTIVITY_STATUS_REJECTED";
+
 /// The outbound consensus decision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Vote {
@@ -116,7 +118,18 @@ impl TurnkeyVoter {
                     .await
             }
         };
-        result.map(|_| ()).map_err(VoteError)
+        // A vote is not an activity of its own: Turnkey answers with the activity that was
+        // voted on, and the SDK reports any status other than completed as an error. A
+        // rejection that lands leaves that activity rejected, so that status means success.
+        match (vote, result) {
+            (_, Ok(_)) => Ok(()),
+            (Vote::Reject, Err(TurnkeyClientError::UnexpectedActivityStatus(status)))
+                if status == ACTIVITY_STATUS_REJECTED =>
+            {
+                Ok(())
+            }
+            (_, Err(error)) => Err(VoteError(error)),
+        }
     }
 }
 

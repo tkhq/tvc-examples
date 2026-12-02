@@ -22,6 +22,8 @@ use tokio::sync::Semaphore;
 
 const ACTIVITY_UPDATES: &str = "ACTIVITY_UPDATES";
 const CONSENSUS_NEEDED: &str = "ACTIVITY_STATUS_CONSENSUS_NEEDED";
+const COMPLETED: &str = "ACTIVITY_STATUS_COMPLETED";
+const REJECTED: &str = "ACTIVITY_STATUS_REJECTED";
 const SIGN_RAW_PAYLOAD_V2: &str = "ACTIVITY_TYPE_SIGN_RAW_PAYLOAD_V2";
 #[derive(Debug)]
 pub(super) struct CapturedVote {
@@ -191,10 +193,7 @@ async fn spawn_turnkey_server_with(
                     }
                     let attempt = attempts.fetch_add(1, Ordering::SeqCst);
                     let status = statuses[attempt.min(statuses.len() - 1)];
-                    (
-                        status,
-                        Json(completed_vote_activity("ACTIVITY_TYPE_APPROVE_ACTIVITY")),
-                    )
+                    (status, Json(voted_activity(COMPLETED)))
                 }
             }),
         )
@@ -204,7 +203,7 @@ async fn spawn_turnkey_server_with(
                 let votes = Arc::clone(&reject_votes);
                 async move {
                     capture_vote(&votes, "reject", &headers, &body);
-                    Json(completed_vote_activity("ACTIVITY_TYPE_REJECT_ACTIVITY"))
+                    Json(voted_activity(REJECTED))
                 }
             }),
         );
@@ -280,13 +279,14 @@ pub(super) fn verify_vote(vote: &CapturedVote, expected_type: &str, expected_pub
     assert!(verifying_key.verify(&vote.raw_body, &signature).is_ok());
 }
 
-fn completed_vote_activity(activity_type: &str) -> serde_json::Value {
+/// Turnkey answers a vote with the activity that was voted on, in its new status.
+fn voted_activity(status: &str) -> serde_json::Value {
     serde_json::json!({
         "activity": {
-            "id": "vote-activity-id",
+            "id": "activity-id",
             "organizationId": "organization-id",
-            "status": "ACTIVITY_STATUS_COMPLETED",
-            "type": activity_type,
+            "status": status,
+            "type": SIGN_RAW_PAYLOAD_V2,
             "fingerprint": "fingerprint",
             "votes": [],
             "appProofs": []
