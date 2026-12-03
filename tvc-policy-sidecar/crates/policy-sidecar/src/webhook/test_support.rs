@@ -16,11 +16,14 @@ use std::{
         Arc, Mutex as StdMutex,
         atomic::{AtomicUsize, Ordering},
     },
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
+use tokio::sync::Semaphore;
 
 const ACTIVITY_UPDATES: &str = "ACTIVITY_UPDATES";
 const CONSENSUS_NEEDED: &str = "ACTIVITY_STATUS_CONSENSUS_NEEDED";
+const COMPLETED: &str = "ACTIVITY_STATUS_COMPLETED";
+const REJECTED: &str = "ACTIVITY_STATUS_REJECTED";
 const SIGN_RAW_PAYLOAD_V2: &str = "ACTIVITY_TYPE_SIGN_RAW_PAYLOAD_V2";
 #[derive(Debug)]
 pub(super) struct CapturedVote {
@@ -130,6 +133,29 @@ pub(super) async fn spawn_turnkey_server_with_vote_statuses(
     webhook_signing_key: SigningKey,
     statuses: Vec<StatusCode>,
 ) -> (String, Arc<StdMutex<Vec<CapturedVote>>>) {
+    spawn_turnkey_server_with(webhook_signing_key, statuses, None).await
+}
+
+/// Start a Turnkey mock whose approve endpoint captures each vote, then holds the response
+/// until a permit is added to the returned gate.
+pub(super) async fn spawn_gated_turnkey_server(
+    webhook_signing_key: SigningKey,
+) -> (String, Arc<StdMutex<Vec<CapturedVote>>>, Arc<Semaphore>) {
+    let gate = Arc::new(Semaphore::new(0));
+    let (base_url, votes) = spawn_turnkey_server_with(
+        webhook_signing_key,
+        vec![StatusCode::OK],
+        Some(Arc::clone(&gate)),
+    )
+    .await;
+    (base_url, votes, gate)
+}
+
+async fn spawn_turnkey_server_with(
+    webhook_signing_key: SigningKey,
+    statuses: Vec<StatusCode>,
+    gate: Option<Arc<Semaphore>>,
+) -> (String, Arc<StdMutex<Vec<CapturedVote>>>) {
     assert!(!statuses.is_empty());
     let statuses = Arc::new(statuses);
     let attempts = Arc::new(AtomicUsize::new(0));
@@ -156,14 +182,18 @@ pub(super) async fn spawn_turnkey_server_with_vote_statuses(
                 let votes = Arc::clone(&approve_votes);
                 let statuses = Arc::clone(&statuses);
                 let attempts = Arc::clone(&attempts);
+                let gate = gate.clone();
                 async move {
                     capture_vote(&votes, "approve", &headers, &body);
+                    if let Some(gate) = gate {
+                        gate.acquire()
+                            .await
+                            .expect("vote gate should stay open")
+                            .forget();
+                    }
                     let attempt = attempts.fetch_add(1, Ordering::SeqCst);
                     let status = statuses[attempt.min(statuses.len() - 1)];
-                    (
-                        status,
-                        Json(completed_vote_activity("ACTIVITY_TYPE_APPROVE_ACTIVITY")),
-                    )
+                    (status, Json(voted_activity(COMPLETED)))
                 }
             }),
         )
@@ -173,7 +203,7 @@ pub(super) async fn spawn_turnkey_server_with_vote_statuses(
                 let votes = Arc::clone(&reject_votes);
                 async move {
                     capture_vote(&votes, "reject", &headers, &body);
-                    Json(completed_vote_activity("ACTIVITY_TYPE_REJECT_ACTIVITY"))
+                    Json(voted_activity(REJECTED))
                 }
             }),
         );
@@ -249,13 +279,14 @@ pub(super) fn verify_vote(vote: &CapturedVote, expected_type: &str, expected_pub
     assert!(verifying_key.verify(&vote.raw_body, &signature).is_ok());
 }
 
-fn completed_vote_activity(activity_type: &str) -> serde_json::Value {
+/// Turnkey answers a vote with the activity that was voted on, in its new status.
+fn voted_activity(status: &str) -> serde_json::Value {
     serde_json::json!({
         "activity": {
-            "id": "vote-activity-id",
+            "id": "activity-id",
             "organizationId": "organization-id",
-            "status": "ACTIVITY_STATUS_COMPLETED",
-            "type": activity_type,
+            "status": status,
+            "type": SIGN_RAW_PAYLOAD_V2,
             "fingerprint": "fingerprint",
             "votes": [],
             "appProofs": []
@@ -308,4 +339,16 @@ pub(super) fn webhook_request(
 pub(super) fn activity_fixture() -> serde_json::Value {
     serde_json::from_slice(&webhook_body(Some(&valid_aptos_transaction())))
         .expect("fixture should be JSON")
+}
+
+/// Poll until `condition` holds, failing the test if the worker never gets there.
+pub(super) async fn wait_for(description: &str, condition: impl Fn() -> bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !condition() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {description}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }

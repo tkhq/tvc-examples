@@ -31,6 +31,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         cli.turnkey_organization_id,
         cli.turnkey_api_base_url,
     )?;
+    app_state.register_metrics(collector.registry())?;
     let app = router::router_with_state(app_state)
         .layer(metrics_layer)
         .route("/metrics", metrics::handler(collector));

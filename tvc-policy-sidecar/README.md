@@ -2,7 +2,7 @@
 
 A [Turnkey Verifiable Cloud (TVC)](https://docs.turnkey.com/features/verifiable-cloud/overview) app that integrates with Turnkey and extends Turnkey policies programmatically. 
 
-It subscribes to Turnkey activity webhooks, verifies webhook signatures, checks activities against additional in-app policies, and submits an approval or rejection vote using its long-lived quorum key. 
+It subscribes to Turnkey activity webhooks, verifies webhook signatures, acknowledges each delivery, and then checks the activity against additional in-app policies and submits an approval or rejection vote using its long-lived quorum key. 
 
 ---
 
@@ -36,10 +36,15 @@ TKMS
 TVC app co-signer
    |
    | verify webhook signature, freshness, and organization
+   | deduplicate on X-Turnkey-Event-Id and queue the activity
+   | return 204 to Turnkey
+   |
+   | then, in a background worker:
    | check activity eligibility
    | parse signing bytes + evaluate Aptos transfer policy
    | submit approve_activity or reject_activity
-   | signed with the quorum-derived API key
+   | signed with the quorum-derived API key,
+   | retrying retryable Turnkey API failures
    v
 TKMS
    |
@@ -68,15 +73,32 @@ batches, and noncanonical signers are ignored without a vote. An ignored activit
 | --- | --- |
 | `GET /health` | Liveness: `{"status":"healthy"}`. |
 | `GET /turnkey/api_public_key` | Compressed P-256 public key and `API_KEY_CURVE_P256`, to be registered as a service user in Turnkey. |
-| `POST /webhooks/turnkey/activity` | Signed Turnkey activity updates; verifies and votes. |
-| `GET /metrics` | Prometheus HTTP metrics. |
+| `POST /webhooks/turnkey/activity` | Signed Turnkey activity updates; verifies, acknowledges, and queues the vote. |
+| `GET /metrics` | Prometheus HTTP metrics and vote outcome counters. |
 | `GET /hello_world`, `GET /time` | Basic diagnostic endpoints. |
 
-The webhook returns `204` after an accepted vote or intentional ignore, `401`
-for authentication failures, `400`/`413` for malformed/oversized requests, and
-`503` for retryable JWKS or Turnkey API failures (including upstream rate limits).
-Terminal Turnkey vote failures return `400` and are not policy rejection votes.
-Requests are limited to 1 MiB.
+Turnkey allows about 1.5 seconds per webhook delivery attempt, retries once, and
+does not redeliver after that. The handler therefore only authenticates and queues
+the activity, and the response code reports whether the delivery was accepted, not
+how the vote went:
+
+| Status | Meaning |
+| --- | --- |
+| `204` | Delivery authenticated and queued, or a duplicate of an event already queued. |
+| `401` | Signature, freshness, or organization check failed. |
+| `400` / `413` | Unexpected event type, malformed body, or body over 1 MiB. |
+| `503` | Webhook verification keys could not be fetched, or the vote queue is full. Turnkey retries these. |
+
+A background worker evaluates each queued activity and submits the vote. Retryable
+Turnkey API failures (timeouts, `408`, `429`, `5xx`) are retried with exponential
+backoff, up to 6 attempts. A vote that still fails is logged and counted; it is not
+a policy rejection, and the activity keeps awaiting consensus.
+
+`GET /metrics` reports what happened to each delivery in
+`tvc_webhook_events_total{outcome=...}`, with outcomes `approved`, `rejected`,
+`ignored`, `invalid`, `duplicate`, `queue_full`, and `vote_failed`, plus
+`tvc_vote_retries_total`. Alert on `vote_failed`: Turnkey does not redeliver an
+acknowledged event.
 
 | CLI argument | Default / purpose |
 | --- | --- |
@@ -139,7 +161,7 @@ quorum signing key as a Turnkey credential. Do not use the known bootstrap key.
 ```
 
 Egress is required to fetch webhook verification keys and submit Turnkey votes.
-Without it, webhook handling fails. The manifest approver
+Without it, webhook deliveries return `503`. The manifest approver
 controls which code runs; both share operators provision the quorum key.
 
 ```sh
@@ -235,8 +257,16 @@ checks organization binding, and votes using the supplied activity fingerprint.
 - Chain ID, expiration, balances, and account rotation/state are not checked.
   The demo assumes unrotated Ed25519 accounts. Address shape alone does not
   establish a chain or curve. The 10 APT limit is per transaction, not cumulative.
-- Every eligible webhook delivery submits a vote. Votes complete before
-  webhook success; there is no background queue.
+- Each eligible event votes once; redeliveries with the same `X-Turnkey-Event-Id`
+  are acknowledged without a second vote. A `204` means the activity was queued,
+  not that the vote landed.
+- The queue and the record of seen event IDs live in memory. Activities that are
+  queued or mid-retry when the app restarts are not voted on, and events the app
+  never received are not recovered. Add a periodic sweep of activities awaiting
+  consensus, or a durable queue, if you need that.
+- Do slow work such as fetching the full activity or calling a chain RPC in the
+  worker ([`worker.rs`](crates/policy-sidecar/src/webhook/worker.rs)), never in
+  the webhook handler.
 - Webhook verification keys are cached, but concurrent cache misses can each
   fetch the JWKS endpoint.
 - The quorum-derived public key stays stable while the quorum key is retained.

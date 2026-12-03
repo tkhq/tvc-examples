@@ -35,6 +35,7 @@ pub(super) const SIGNATURE_HEADER: &str = "x-turnkey-signature";
 pub(super) struct VerifiedDelivery {
     pub(super) organization_id: String,
     pub(super) event_type: String,
+    pub(super) event_id: String,
 }
 
 /// Authentication or key-discovery failure.
@@ -168,6 +169,7 @@ impl WebhookVerifier {
         Ok(VerifiedDelivery {
             organization_id,
             event_type,
+            event_id,
         })
     }
 
@@ -339,6 +341,7 @@ mod tests {
             Ok(VerifiedDelivery {
                 organization_id: "organization-id".to_owned(),
                 event_type: ACTIVITY_UPDATES.to_owned(),
+                event_id: "event-1".to_owned(),
             })
         );
         assert_eq!(

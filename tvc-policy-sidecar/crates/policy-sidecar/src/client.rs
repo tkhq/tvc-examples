@@ -2,7 +2,9 @@
 
 use std::time::Duration;
 
-const EGRESS_REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
+/// This client fetches webhook verification keys inside the webhook request, so it must
+/// stay below Turnkey's 1.5 second delivery timeout. A slower fetch returns `503` instead.
+const EGRESS_REQUEST_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Clone)]
 pub(crate) struct HttpClient {
